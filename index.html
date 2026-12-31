@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Isle of Blood</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%230b1522'/><path d='M3 3l10 10M13 3L3 13' stroke='%23c4302b' stroke-width='3'/></svg>">
+<style>
+:root {
+    --ink: #2b1a10; --paper: #e6cf9c; --paper-dark: #c9a868; --blood: #b3261e;
+    --gold: #f3c14b; --night: #070b16; --bone: #efe6d0;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: var(--night); color: var(--bone); font: 16px/1.45 var(--serif); }
+canvas#view { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+button, input { font: inherit; }
+[hidden] { display: none !important; }
+
+.hud { position: fixed; pointer-events: none; text-shadow: 0 1px 3px #000, 0 0 8px #000; }
+#status { left: 20px; top: 16px; display: grid; gap: 6px; }
+#health { width: 210px; height: 14px; border: 2px solid var(--bone); border-radius: 3px; background: #0009; }
+#health i { display: block; height: 100%; background: var(--blood); transition: width .15s; }
+#purse { font-size: 24px; color: var(--gold); font-variant-numeric: tabular-nums; }
+#keys { letter-spacing: 6px; font-size: 18px; }
+#keys span { opacity: .55; filter: grayscale(1) brightness(1.6); } #keys span.held { opacity: 1; filter: sepia(1) saturate(4) brightness(1.7); }
+#quest { top: 16px; left: 50%; transform: translateX(-50%); text-align: center; max-width: 46vw; }
+#quest b { display: block; font-size: 18px; font-weight: 600; }
+#quest span { font-size: 15px; opacity: .85; }
+#compass { right: 16px; top: 12px; width: 120px; height: 120px; }
+#detector { left: 50%; bottom: 20px; transform: translateX(-50%); width: 260px; text-align: center; font-size: 14px; }
+#detector .bar { height: 10px; border: 1px solid #efe6d088; border-radius: 6px; background: #0009; overflow: hidden; margin-top: 4px; }
+#detector i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, #4d8f6d, var(--gold) 65%, #ff5b3a); }
+#detector.ping .bar { box-shadow: 0 0 14px var(--gold); border-color: var(--gold); }
+#hint { left: 50%; bottom: 84px; transform: translateX(-50%); font-size: 17px; white-space: nowrap; }
+kbd { font: 600 13px/1 ui-monospace, Menlo, monospace; padding: 3px 7px; border: 1px solid currentColor; border-radius: 4px; }
+
+.overlay { position: fixed; inset: 0; display: grid; place-items: center; background: #04070fb8; padding: 20px; }
+.parchment { color: var(--ink); background: radial-gradient(ellipse at center, var(--paper) 55%, var(--paper-dark)); box-shadow: 0 18px 60px #000c, inset 0 0 50px #7a4f1e66; border-radius: 3px; max-height: calc(100vh - 40px); overflow: auto; }
+.scroll { width: min(520px, 100%); padding: 34px 40px; text-align: center; }
+.scroll h1 { margin: 0 0 6px; font-size: 46px; line-height: 1.05; color: var(--blood); font-weight: 700; }
+.scroll h2 { margin: 0 0 14px; font-size: 25px; font-weight: 700; }
+.scroll p { margin: 10px 0; }
+#riddle { white-space: pre-line; font-size: 20px; font-style: italic; }
+.scroll button { margin-top: 16px; padding: 10px 26px; border: 0; border-radius: 3px; background: var(--blood); color: #fff6e0; font-size: 18px; cursor: pointer; }
+.scroll button:hover { background: #cf352c; }
+.scroll button:focus-visible, .scroll input:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+.scroll button:disabled { opacity: .5; }
+.keys { display: grid; grid-template-columns: auto 1fr; gap: 7px 14px; text-align: left; margin: 18px auto; width: max-content; max-width: 100%; }
+.keys dt { text-align: right; } .keys dd { margin: 0; }
+label input { width: 9em; padding: 6px 10px; border: 1px solid #7a4f1e; border-radius: 3px; background: #fff4d6; color: var(--ink); }
+#chart .parchment { display: grid; grid-template-columns: auto minmax(200px, 270px); gap: 26px; padding: 26px; align-items: start; }
+#chart canvas { width: min(76vh, 56vw); aspect-ratio: 1; display: block; }
+#chart h2 { margin: 0 0 8px; } #log { white-space: pre-line; font-style: italic; }
+@media (max-width: 760px) {
+    #compass { width: 84px; height: 84px; } #quest { top: 110px; max-width: 90vw; width: 90vw; } #health { width: 130px; }
+    #chart .parchment { grid-template-columns: 1fr; } #chart canvas { width: 80vw; } .scroll { padding: 26px 20px; }
+}
+</style>
+</head>
+<body>
+<canvas id="view"></canvas>
+
+<div class="hud" id="status">
+    <div id="health" role="meter" aria-label="Health" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+    <div id="purse">0 gold</div>
+    <div id="keys" aria-label="Keys held"><span>🗝</span><span>🗝</span><span>🗝</span></div>
+</div>
+<div class="hud" id="quest"><b></b><span></span></div>
+<canvas class="hud" id="compass" width="240" height="240"></canvas>
+<div class="hud" id="detector">Metal detector<div class="bar"><i></i></div></div>
+<div class="hud" id="hint"></div>
+
+<div class="overlay" id="chart" hidden>
+    <div class="parchment">
+        <canvas id="map" width="960" height="960"></canvas>
+        <div><h2>Captain's log</h2><div id="log"></div><p><kbd>M</kbd> put the map away</p></div>
+    </div>
+</div>
+
+<div class="overlay" id="letter" hidden>
+    <div class="parchment scroll"><h2></h2><p id="riddle"></p><button>Take it</button></div>
+</div>
+
+<div class="overlay" id="title">
+    <form class="parchment scroll">
+        <h1>Isle of Blood</h1>
+        <p id="tale">Six riddles, three keys, one captain's hoard. Find the bottle on the beach and follow where it leads.</p>
+        <dl class="keys">
+            <dt><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd></dt><dd>walk or sail</dd>
+            <dt><kbd>Space</kbd></dt><dd>dig where you stand</dd>
+            <dt><kbd>J</kbd> or click</dt><dd>swing your cutlass</dd>
+            <dt><kbd>E</kbd></dt><dd>board ship, go ashore, open</dd>
+            <dt><kbd>L</kbd></dt><dd>lantern: dark hides you</dd>
+            <dt><kbd>M</kbd> / <kbd>U</kbd></dt><dd>treasure map / mute</dd>
+        </dl>
+        <p><label>World seed <input id="seed" inputmode="numeric" pattern="[0-9]{1,18}" required></label></p>
+        <button id="sail" disabled>Set sail</button>
+    </form>
+</div>
+<script type="module" src="main.js"></script>
+</body>
+</html>
