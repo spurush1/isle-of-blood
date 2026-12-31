@@ -1,0 +1,632 @@
+/// The simulation: one fixed-step `Game.step` drives everything on the island.
+namespace treasure_wasm
+
+/// Bits of the input word. `web/main.js` mirrors these.
+pub const KEY_UP: u32 = 1
+pub const KEY_DOWN: u32 = 2
+pub const KEY_LEFT: u32 = 4
+pub const KEY_RIGHT: u32 = 8
+pub const KEY_DIG: u32 = 16
+pub const KEY_SLASH: u32 = 32
+pub const KEY_USE: u32 = 64
+pub const KEY_LANTERN: u32 = 128
+pub const KEY_REVIVE: u32 = 256
+
+pub const MAX_HEALTH: f32 = 100.0
+pub const DETECTOR_REACH: f32 = 10.0
+const DIG_SECONDS: f32 = 0.9
+const RISE_SECONDS: f32 = 1.1
+const BOARD_REACH: f32 = 2.3
+const MAX_PARTICLES: u64 = 240
+const MAX_EVENTS: u64 = 32
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Playing, Dead, Won }
+
+pub fn Phase.code(p: Phase) -> u8 {
+    match p {
+        .Playing => 0
+        .Dead => 1
+        .Won => 2
+    }
+}
+
+/// Something JavaScript should show or play. `value` is an amount or an index.
+@derive(Copy, Eq, Show)
+pub enum Cue {
+    Ping
+    Stroke
+    Hole
+    Chest
+    Stash
+    Key
+    Message
+    Rise
+    Rattle
+    Slash
+    Clash
+    Shatter
+    Hurt
+    Death
+    Victory
+    Board
+    Ashore
+    Locked
+    Sinking
+    Blocked
+    Lantern
+}
+
+pub fn Cue.code(c: Cue) -> u8 {
+    match c {
+        .Ping => 1
+        .Stroke => 2
+        .Hole => 3
+        .Chest => 4
+        .Stash => 5
+        .Key => 6
+        .Message => 7
+        .Rise => 8
+        .Rattle => 9
+        .Slash => 10
+        .Clash => 11
+        .Shatter => 12
+        .Hurt => 13
+        .Death => 14
+        .Victory => 15
+        .Board => 16
+        .Ashore => 17
+        .Locked => 18
+        .Sinking => 19
+        .Blocked => 20
+        .Lantern => 21
+    }
+}
+
+@derive(Copy)
+pub struct Event {
+    pub cue: Cue
+    pub at: Point
+    pub value: f32
+}
+
+@derive(Copy, Eq, Show)
+pub struct Point {
+    pub x: f32
+    pub y: f32
+}
+
+pub fn Point.of(s: Spot) -> Point { Point { x: s.x.to_f32() + 0.5, y: s.y.to_f32() + 0.5 } }
+
+pub fn Point.spot(p: Point) -> Spot { Spot { x: p.x.floor().to_i32(), y: p.y.floor().to_i32() } }
+
+pub fn Point.distance(a: Point, b: Point) -> f32 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// The unit vector from `a` towards `b`, or zero when they coincide.
+priv fn aim(a: Point, b: Point) -> Point {
+    let d = a.distance(b)
+    if d < 0.0001 { return Point { x: 0.0, y: 0.0 } }
+    Point { x: (b.x - a.x) / d, y: (b.y - a.y) / d }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Dust { Sand, Spray, Gold, Bone, Blood }
+
+pub fn Dust.code(d: Dust) -> u8 {
+    match d {
+        .Sand => 0
+        .Spray => 1
+        .Gold => 2
+        .Bone => 3
+        .Blood => 4
+    }
+}
+
+@derive(Copy)
+pub struct Particle {
+    pub at: Point
+    pub vx: f32
+    pub vy: f32
+    pub age: f32
+    pub life: f32
+    pub dust: Dust
+}
+
+@derive(Copy)
+pub struct Skeleton {
+    pub at: Point
+    pub health: i32
+    /// Seconds left climbing out of the ground.
+    pub rising: f32
+    pub cooldown: f32
+    pub flash: f32
+    pub facing: f32
+}
+
+@derive(Copy)
+pub struct Player {
+    pub at: Point
+    pub facing: Point
+    pub moving: bool
+    pub aboard: bool
+    pub lantern: bool
+    pub health: f32
+    pub gold: u32
+    /// Seconds into the current dig, or negative when not digging.
+    pub digging: f32
+    pub slashing: f32
+    /// Seconds of safety left after a hit.
+    pub guarded: f32
+    pub calm: f32
+    pub sinking: f32
+}
+
+pub struct Game {
+    pub hunt: Hunt
+    pub fog: Fog
+    pub dug: Vec<bool>
+    pub player: Player
+    pub ship: Point
+    pub skeletons: Vec<Skeleton>
+    pub particles: Vec<Particle>
+    pub events: Vec<Event>
+    pub phase: Phase
+    pub time: f32
+    /// Metal detector strength, `0.0..=1.0`.
+    pub signal: f32
+    ping_in: f32
+    rattle_in: f32
+    wake_in: f32
+    held: u32
+    lit_from: Spot
+    lit_reach: f32
+    rng: std.rand.Rng
+}
+
+pub fn Game.new(seed: u64) -> Game {
+    let hunt = Hunt.generate(seed)
+    let at = Point.of(hunt.spawn)
+    let ship = Point.of(hunt.ship)
+    let g = Game {
+        player: Player {
+            at, facing: Point { x: 0.0, y: 1.0 }, moving: false, aboard: false, lantern: true
+            health: MAX_HEALTH, gold: 0, digging: -1.0, slashing: 0.0, guarded: 0.0, calm: 0.0
+            sinking: 0.0
+        }
+        hunt, fog: Fog.new(), dug: Vec.filled(TILES, false), ship
+        skeletons: [], particles: [], events: [], phase: .Playing, time: 0.0, signal: 0.0
+        ping_in: 0.0, rattle_in: 1.0, wake_in: 0.0, held: 0
+        lit_from: Spot { x: -1, y: -1 }, lit_reach: 0.0
+        rng: std.rand.seeded(seed ^ 0xb100d)
+    }
+    g.light_up()
+    g
+}
+
+/// Advances `dt` seconds with `keys` held. Dig, slash, use, lantern and revive act on the press.
+pub fn Game.step(mut g: Game, dt: f32, keys: u32) {
+    let pressed = keys & ~g.held
+    g.held = keys
+    g.time += dt
+    g.drift(dt)
+    if g.phase is .Dead && pressed & KEY_REVIVE != 0 { g.revive() }
+    if !(g.phase is .Playing) { return }
+    g.player.slashing = (g.player.slashing - dt).max(0.0)
+    g.player.guarded = (g.player.guarded - dt).max(0.0)
+    if pressed & KEY_LANTERN != 0 {
+        g.player.lantern = !g.player.lantern
+        g.emit(.Lantern, g.player.at, 0.0)
+    }
+    if g.player.digging >= 0.0 {
+        g.dig(dt)
+    } else {
+        if pressed & KEY_USE != 0 { g.interact() }
+        if pressed & KEY_SLASH != 0 { g.slash() }
+        g.travel(dt, keys)
+        if pressed & KEY_DIG != 0 { g.start_dig() }
+    }
+    g.find_message()
+    g.sink(dt)
+    g.haunt(dt)
+    g.detect(dt)
+    g.heal(dt)
+    g.light_up()
+}
+
+pub fn Game.emit(mut g: Game, cue: Cue, at: Point, value: f32) {
+    if g.events.len() < MAX_EVENTS { g.events.push(Event { cue, at, value }) }
+}
+
+pub fn Game.burst(mut g: Game, at: Point, dust: Dust, count: u64, speed: f32) {
+    for _ in 0..count {
+        if g.particles.len() >= MAX_PARTICLES { return }
+        let angle = g.rng.range_f32(0.0, std.f32.TAU)
+        let v = g.rng.range_f32(0.2, 1.0) * speed
+        let life = g.rng.range_f32(0.35, 0.9)
+        g.particles.push(Particle { at, vx: angle.cos() * v, vy: angle.sin() * v - speed * 0.5, age: 0.0, life, dust })
+    }
+}
+
+/// Moves particles and drops the spent ones.
+priv fn Game.drift(mut g: Game, dt: f32) {
+    for p in mut g.particles {
+        p.age += dt
+        p.at.x += p.vx * dt
+        p.at.y += p.vy * dt
+        p.vy += 6.0 * dt
+    }
+    g.particles.retain({ p => p.age < p.life })
+}
+
+priv fn tile_speed(t: Tile) -> f32 {
+    match t {
+        .Reef => 2.6
+        .Jungle => 3.5
+        .Quicksand => 1.3
+        _ => 4.8
+    }
+}
+
+/// Whether a body of half-width `r` fits at `p`.
+priv fn fits(w: World, p: Point, r: f32, pass: Tile -> bool) -> bool {
+    pass(w.at(Point { x: p.x - r, y: p.y - r }.spot()))
+        && pass(w.at(Point { x: p.x + r, y: p.y - r }.spot()))
+        && pass(w.at(Point { x: p.x - r, y: p.y + r }.spot()))
+        && pass(w.at(Point { x: p.x + r, y: p.y + r }.spot()))
+}
+
+/// `from` moved by `(dx, dy)`, sliding along whatever is in the way.
+priv fn slide(w: World, from: Point, dx: f32, dy: f32, r: f32, pass: Tile -> bool) -> Point {
+    let p = from
+    let across = Point { x: p.x + dx, ..p }
+    if fits(w, across, r, pass) { p = across }
+    let down = Point { y: p.y + dy, ..p }
+    if fits(w, down, r, pass) { p = down }
+    p
+}
+
+priv fn Game.travel(mut g: Game, dt: f32, keys: u32) {
+    let dx: f32 = 0.0
+    let dy: f32 = 0.0
+    if keys & KEY_LEFT != 0 { dx -= 1.0 }
+    if keys & KEY_RIGHT != 0 { dx += 1.0 }
+    if keys & KEY_UP != 0 { dy -= 1.0 }
+    if keys & KEY_DOWN != 0 { dy += 1.0 }
+    g.player.moving = dx != 0.0 || dy != 0.0
+    if !g.player.moving { return }
+    let length = (dx * dx + dy * dy).sqrt()
+    g.player.facing = Point { x: dx / length, y: dy / length }
+    let at = g.player.at
+    let pace = dt * (if g.player.aboard { 9.0 } else { tile_speed(g.hunt.world.at(at.spot())) })
+    let sx = g.player.facing.x * pace
+    let sy = g.player.facing.y * pace
+    if g.player.aboard {
+        g.player.at = slide(g.hunt.world, at, sx, sy, 0.35, { t => t.is_sailable() })
+        g.ship = g.player.at
+        g.wake_in -= dt
+        if g.wake_in <= 0.0 {
+            g.wake_in = 0.09
+            g.burst(at, .Spray, 2, 0.8)
+        }
+    } else {
+        g.player.at = slide(g.hunt.world, at, sx, sy, 0.28, { t => t.is_walkable() })
+    }
+}
+
+/// The use key: open a locked chest, climb aboard, or go ashore.
+priv fn Game.interact(mut g: Game) {
+    let at = g.player.at
+    if g.player.aboard {
+        let .Some(s) = g.landing() else {
+            g.emit(.Blocked, at, 1.0)
+            return
+        }
+        g.player.aboard = false
+        g.player.at = Point.of(s)
+        g.emit(.Ashore, at, 0.0)
+        return
+    }
+    for n in 0..STEPS {
+        let step = g.hunt.steps[n]
+        if step.unearthed && !step.opened && Point.of(step.chest).distance(at) < 1.8 {
+            g.try_open(n)
+            return
+        }
+    }
+    if g.ship.distance(at) < BOARD_REACH {
+        g.player.aboard = true
+        g.player.at = g.ship
+        g.emit(.Board, at, 0.0)
+    }
+}
+
+/// The nearest firm tile to step off onto, dry land before reef.
+pub fn Game.landing(g: Game) -> Option<Spot> {
+    let from = g.player.at.spot()
+    let best: Option<Spot> = .None
+    let score: f32 = 1000.0
+    for dy in -2i32..=2 {
+        for dx in -2i32..=2 {
+            let s = from.shift(dx, dy)
+            let t = g.hunt.world.at(s)
+            if !t.is_safe() { continue }
+            let far = Point.of(s).distance(g.player.at) + (if t is .Reef { 100.0 } else { 0.0 })
+            if far % 100.0 < BOARD_REACH && far < score {
+                score = far
+                best = .Some(s)
+            }
+        }
+    }
+    best
+}
+
+priv fn Game.start_dig(mut g: Game) {
+    let s = g.player.at.spot()
+    if g.player.aboard || !g.hunt.world.at(s).is_diggable() || g.dug[s.index()] {
+        g.emit(.Blocked, g.player.at, 0.0)
+        return
+    }
+    g.player.digging = 0.0
+    g.player.moving = false
+}
+
+/// Three strokes of the shovel, then the hole.
+priv fn Game.dig(mut g: Game, dt: f32) {
+    let before = g.player.digging
+    let after = before + dt
+    let at = g.player.at
+    if before == 0.0 || (before / 0.3).floor() < (after / 0.3).floor() && after < DIG_SECONDS {
+        g.emit(.Stroke, at, 0.0)
+        g.burst(at, .Sand, 9, 2.4)
+    }
+    g.player.digging = after
+    if after < DIG_SECONDS { return }
+    g.player.digging = -1.0
+    g.unearth(at.spot())
+}
+
+/// Opens the ground at `s`. A chest or stash one pace away is close enough.
+pub fn Game.unearth(mut g: Game, s: Spot) {
+    g.dug[s.index()] = true
+    for n in 0..STEPS {
+        let step = g.hunt.steps[n]
+        if !step.unearthed && step.chest.paces_to(s) <= 1 {
+            g.dug[step.chest.index()] = true
+            g.hunt.steps[n].unearthed = true
+            if step.cursed { g.ambush(step.chest, 3 + n / 3) }
+            g.try_open(n)
+            return
+        }
+    }
+    for i in 0..g.hunt.stashes.len() {
+        let stash = g.hunt.stashes[i]
+        if !stash.taken && stash.at.paces_to(s) <= 1 {
+            g.hunt.stashes[i].taken = true
+            g.dug[stash.at.index()] = true
+            g.player.gold += stash.gold
+            g.emit(.Stash, Point.of(stash.at), stash.gold.to_f32())
+            g.burst(Point.of(stash.at), .Gold, 14, 2.6)
+            if stash.cursed { g.ambush(stash.at, 2) }
+            return
+        }
+    }
+    g.emit(.Hole, Point.of(s), 0.0)
+}
+
+/// Opens chest `n`, unless it is the captain's hoard and keys are missing.
+priv fn Game.try_open(mut g: Game, n: u64) {
+    let step = g.hunt.steps[n]
+    let at = Point.of(step.chest)
+    let last = n + 1 == STEPS
+    if last && g.hunt.keys_held() < KEYS_NEEDED {
+        g.emit(.Locked, at, (KEYS_NEEDED - g.hunt.keys_held()).to_f32())
+        return
+    }
+    g.hunt.steps[n].opened = true
+    g.player.gold += step.gold
+    g.emit(.Chest, at, step.gold.to_f32())
+    g.burst(at, .Gold, 40, 3.6)
+    if step.key { g.emit(.Key, at, g.hunt.keys_held().to_f32()) }
+    if last {
+        g.phase = .Won
+        g.emit(.Victory, at, g.player.gold.to_f32())
+    }
+}
+
+/// Raises up to `count` skeletons around `s`.
+priv fn Game.ambush(mut g: Game, s: Spot, count: u64) {
+    let raised = 0u64
+    for _ in 0u64..80 {
+        if raised == count { break }
+        let p = s.shift(g.rng.range_i32(-4, 5), g.rng.range_i32(-4, 5))
+        if p.paces_to(s) < 2 || !is_haunt(g.hunt.world.at(p)) { continue }
+        raised += 1
+        g.skeletons.push(Skeleton {
+            at: Point.of(p), health: 3, rising: RISE_SECONDS, cooldown: 0.4, flash: 0.0, facing: 1.0
+        })
+        g.burst(Point.of(p), .Sand, 8, 2.0)
+        g.emit(.Rise, Point.of(p), 0.0)
+    }
+}
+
+/// Bones shun water and quicksand.
+priv fn is_haunt(t: Tile) -> bool { t is .Sand | .Jungle | .Temple }
+
+priv fn Game.slash(mut g: Game) {
+    if g.player.aboard || g.player.slashing > 0.0 { return }
+    g.player.slashing = 0.34
+    let at = g.player.at
+    let face = g.player.facing
+    g.emit(.Slash, at, 0.0)
+    for i in 0..g.skeletons.len() {
+        let foe = g.skeletons[i]
+        let d = foe.at.distance(at)
+        let to = aim(at, foe.at)
+        if foe.rising > 0.0 || d > 1.9 || (d > 0.7 && to.x * face.x + to.y * face.y < 0.1) { continue }
+        foe.health -= 1
+        foe.flash = 0.18
+        foe.cooldown = foe.cooldown.max(0.35)
+        foe.at = slide(g.hunt.world, foe.at, to.x * 0.7, to.y * 0.7, 0.28, is_haunt)
+        g.skeletons[i] = foe
+        g.emit(if foe.health > 0 { Cue.Clash } else { Cue.Shatter }, foe.at, 0.0)
+        g.burst(foe.at, .Bone, if foe.health > 0 { 5 } else { 18 }, 2.6)
+    }
+    g.skeletons.retain({ foe => foe.health > 0 })
+}
+
+/// Skeletons climb out, give chase over dry land, and strike.
+priv fn Game.haunt(mut g: Game, dt: f32) {
+    let prey = g.player.at
+    let sight: f32 = if g.player.lantern { 16.0 } else { 7.0 }
+    let rattled = false
+    for i in 0..g.skeletons.len() {
+        let foe = g.skeletons[i]
+        foe.flash = (foe.flash - dt).max(0.0)
+        foe.cooldown = (foe.cooldown - dt).max(0.0)
+        if foe.rising > 0.0 {
+            foe.rising -= dt
+            g.skeletons[i] = foe
+            continue
+        }
+        let d = foe.at.distance(prey)
+        if !g.player.aboard && d < sight {
+            rattled = true
+            let to = aim(foe.at, prey)
+            if to.x != 0.0 { foe.facing = to.x.signum() }
+            if d > 0.8 {
+                let away = g.crowding(i)
+                let pace = 2.7 * dt
+                foe.at = slide(g.hunt.world, foe.at, (to.x + away.x) * pace, (to.y + away.y) * pace, 0.28, is_haunt)
+            } else if foe.cooldown <= 0.0 {
+                foe.cooldown = 1.0
+                g.wound(12.0)
+            }
+        }
+        g.skeletons[i] = foe
+    }
+    g.rattle_in -= dt
+    if rattled && g.rattle_in <= 0.0 {
+        g.rattle_in = g.rng.range_f32(0.7, 1.5)
+        g.emit(.Rattle, prey, 0.0)
+    }
+}
+
+/// A push that keeps skeleton `i` from standing inside another.
+priv fn Game.crowding(g: Game, i: u64) -> Point {
+    let push = Point { x: 0.0, y: 0.0 }
+    for j in 0..g.skeletons.len() {
+        if j == i || g.skeletons[j].at.distance(g.skeletons[i].at) > 0.8 { continue }
+        let away = aim(g.skeletons[j].at, g.skeletons[i].at)
+        push.x += away.x * 0.8
+        push.y += away.y * 0.8
+    }
+    push
+}
+
+/// Hurts the player, unless they were just hit.
+pub fn Game.wound(mut g: Game, amount: f32) {
+    if g.player.guarded > 0.0 || !(g.phase is .Playing) { return }
+    g.player.guarded = 0.6
+    g.player.calm = 0.0
+    g.player.health = (g.player.health - amount).max(0.0)
+    g.burst(g.player.at, .Blood, 8, 2.2)
+    if g.player.health > 0.0 {
+        g.emit(.Hurt, g.player.at, amount)
+        return
+    }
+    g.phase = .Dead
+    g.player.digging = -1.0
+    g.player.moving = false
+    let lost = g.player.gold / 4
+    g.player.gold -= lost
+    g.emit(.Death, g.player.at, lost.to_f32())
+}
+
+/// Washes the player up where they first landed, with the ship moored beside them.
+priv fn Game.revive(mut g: Game) {
+    g.player.at = Point.of(g.hunt.spawn)
+    g.ship = Point.of(g.hunt.ship)
+    g.player.aboard = false
+    g.player.health = MAX_HEALTH
+    g.player.guarded = 1.5
+    g.player.sinking = 0.0
+    g.skeletons.clear()
+    g.phase = .Playing
+}
+
+priv fn Game.sink(mut g: Game, dt: f32) {
+    if g.player.aboard || !(g.hunt.world.at(g.player.at.spot()) is .Quicksand) {
+        g.player.sinking = 0.0
+        return
+    }
+    if g.player.sinking == 0.0 { g.emit(.Sinking, g.player.at, 0.0) }
+    g.player.sinking += dt
+    if g.player.sinking > 1.6 { g.wound(7.0) }
+}
+
+/// Ten quiet seconds and wounds begin to close.
+priv fn Game.heal(mut g: Game, dt: f32) {
+    if !(g.phase is .Playing) { return }
+    g.player.calm += dt
+    if g.player.calm > 10.0 { g.player.health = (g.player.health + 4.0 * dt).min(MAX_HEALTH) }
+}
+
+/// Distance to the nearest gold still in the ground.
+pub fn Game.nearest_gold(g: Game) -> f32 {
+    let best: f32 = 1000.0
+    for step in g.hunt.steps {
+        if !step.unearthed { best = best.min(Point.of(step.chest).distance(g.player.at)) }
+    }
+    for stash in g.hunt.stashes {
+        if !stash.taken { best = best.min(Point.of(stash.at).distance(g.player.at)) }
+    }
+    best
+}
+
+/// Seconds between pings at `signal` strength: slow at the edge, frantic on top of it.
+pub fn ping_gap(signal: f32) -> f32 { 1.3 - 1.2 * signal }
+
+priv fn Game.detect(mut g: Game, dt: f32) {
+    let d = g.nearest_gold()
+    g.signal = if g.player.aboard || d >= DETECTOR_REACH { 0.0 } else { 1.0 - d / DETECTOR_REACH }
+    g.ping_in = (g.ping_in - dt).min(ping_gap(g.signal))
+    if g.signal > 0.0 && g.ping_in <= 0.0 {
+        g.ping_in = ping_gap(g.signal)
+        g.emit(.Ping, g.player.at, g.signal)
+    }
+}
+
+priv fn Game.find_message(mut g: Game) {
+    if g.player.aboard { return }
+    for n in 0..STEPS {
+        let at = Point.of(g.hunt.steps[n].message)
+        if g.hunt.is_message_out(n) && at.distance(g.player.at) < 1.0 {
+            g.hunt.steps[n].read = true
+            g.emit(.Message, at, n.to_f32())
+        }
+    }
+}
+
+/// Where the compass needle points: the next message, or the landmark it names.
+pub fn Game.objective(g: Game) -> Option<Spot> {
+    for step in g.hunt.steps {
+        if step.opened { continue }
+        if step.unearthed { return .Some(step.chest) }
+        return .Some(if step.read { g.hunt.landmarks[step.landmark].at } else { step.message })
+    }
+    .None
+}
+
+/// Relights the fog when the player changes tile or lamp.
+priv fn Game.light_up(mut g: Game) {
+    let from = g.player.at.spot()
+    let reach = if g.player.aboard { DECK_REACH } else if g.player.lantern { LANTERN_REACH } else { DARK_REACH }
+    if from == g.lit_from && reach == g.lit_reach { return }
+    g.lit_from = from
+    g.lit_reach = reach
+    g.fog.relight(g.hunt.world, from, reach)
+}

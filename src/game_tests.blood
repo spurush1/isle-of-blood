@@ -1,0 +1,214 @@
+/// Play rules: digging, chests, keys, the detector, the lantern, skeletons and the ship.
+namespace treasure_wasm
+
+const TICK: f32 = 0.016666668
+
+priv fn count_cue(g: Game, cue: Cue) -> u64 {
+    g.events.fold(0, { (n: u64, e: Event) -> u64 => if e.cue == cue { n + 1 } else { n } })
+}
+
+priv fn count_lit(g: Game) -> u64 {
+    g.fog.lit.fold(0, { (n: u64, b: u8) -> u64 => if b > 0 { n + 1 } else { n } })
+}
+
+priv fn stand(mut g: Game, s: Spot) {
+    g.player.aboard = false
+    g.player.at = Point.of(s)
+}
+
+/// Holds `keys` for `ticks` steps, forgetting old events first.
+priv fn hold(mut g: Game, keys: u32, ticks: u64) {
+    g.events.clear()
+    for _ in 0..ticks { g.step(TICK, keys) }
+}
+
+/// Reads each message, digs each chest and returns once step `count` is opened.
+priv fn finish_steps(mut g: Game, count: u64) {
+    for n in 0..count {
+        stand(mut g, g.hunt.steps[n].message)
+        g.step(TICK, 0)
+        assert g.hunt.steps[n].read
+        stand(mut g, g.hunt.steps[n].chest)
+        g.unearth(g.hunt.steps[n].chest)
+        assert g.hunt.steps[n].opened
+        g.skeletons.clear()
+        g.events.clear()
+    }
+}
+
+test "the whole chain can be played to victory" {
+    let g = Game.new(11)
+    finish_steps(mut g, STEPS)
+    assert g.phase == .Won
+    assert g.hunt.keys_held() == KEYS_NEEDED
+    assert g.player.gold >= 1500
+    assert g.objective().is_none()
+}
+
+test "the hoard stays locked until every key is held" {
+    let g = Game.new(11)
+    let last = STEPS - 1
+    let chest = g.hunt.steps[last].chest
+    stand(mut g, chest)
+    g.unearth(chest)
+    assert g.hunt.steps[last].unearthed && !g.hunt.steps[last].opened
+    assert count_cue(g, .Locked) == 1
+    assert g.phase == .Playing
+    g.skeletons.clear()
+    finish_steps(mut g, last)
+    stand(mut g, chest)
+    hold(mut g, KEY_USE, 1)
+    assert g.phase == .Won
+}
+
+test "a message only washes up once the chest before it is open" {
+    let g = Game.new(5)
+    assert g.hunt.is_message_out(0) && !g.hunt.is_message_out(1)
+    stand(mut g, g.hunt.steps[1].message)
+    g.step(TICK, 0)
+    assert !g.hunt.steps[1].read
+    finish_steps(mut g, 1)
+    assert g.hunt.is_message_out(1)
+}
+
+test "digging takes three strokes and leaves a hole" {
+    let g = Game.new(3)
+    // Somewhere diggable with nothing in reach.
+    let bare: Option<Spot> = .None
+    for i in 0..TILES {
+        let s = Spot.from_index(i)
+        if !g.hunt.world.at(s).is_diggable() { continue }
+        stand(mut g, s)
+        if g.nearest_gold() > 4.0 {
+            bare = .Some(s)
+            break
+        }
+    }
+    let .Some(s) = bare else { fail NotFound {} }
+    stand(mut g, s)
+    hold(mut g, KEY_DIG, 70)
+    assert g.dug[s.index()]
+    assert count_cue(g, .Stroke) == 3
+    assert count_cue(g, .Hole) == 1
+    assert g.particles.len() > 0
+    hold(mut g, 0, 1)
+    hold(mut g, KEY_DIG, 1)
+    assert count_cue(g, .Blocked) == 1
+}
+
+test "a cursed chest raises skeletons and a clean one does not" {
+    let g = Game.new(9)
+    assert !g.hunt.steps[0].cursed && g.hunt.steps[1].cursed
+    g.unearth(g.hunt.steps[0].chest)
+    assert g.skeletons.len() == 0
+    g.unearth(g.hunt.steps[1].chest)
+    assert g.skeletons.len() >= 1
+    assert count_cue(g, .Rise) == g.skeletons.len()
+}
+
+test "skeletons rise, chase and wound, and three cuts fell one" {
+    let g = Game.new(9)
+    let s = g.hunt.spawn
+    g.unearth(g.hunt.steps[1].chest)
+    let foe = g.skeletons[0]
+    foe.at = Point.of(s)
+    foe.at.x += 0.6
+    g.skeletons.clear()
+    g.skeletons.push(foe)
+    stand(mut g, s)
+    hold(mut g, 0, 20)
+    assert g.player.health == MAX_HEALTH
+    hold(mut g, 0, 90)
+    assert g.player.health < MAX_HEALTH
+    for _ in 0u64..3 {
+        g.skeletons[0].at = g.player.at
+        hold(mut g, KEY_SLASH, 1)
+        hold(mut g, 0, 25)
+    }
+    assert g.skeletons.len() == 0
+}
+
+test "death costs a quarter of the gold, and reviving returns to the landing" {
+    let g = Game.new(2)
+    g.player.gold = 100
+    g.wound(500.0)
+    assert g.phase == .Dead && g.player.gold == 75
+    hold(mut g, KEY_REVIVE, 1)
+    assert g.phase == .Playing && g.player.health == MAX_HEALTH
+    assert g.player.at.spot() == g.hunt.spawn
+}
+
+test "the detector pings faster nearer gold and falls silent far away" {
+    let g = Game.new(4)
+    let at = g.hunt.steps[0].chest
+    assert ping_gap(0.9) < ping_gap(0.2)
+    stand(mut g, at)
+    hold(mut g, 0, 120)
+    let near = count_cue(g, .Ping)
+    assert g.signal > 0.9 && near >= 10
+    stand(mut g, Spot { x: 0, y: 0 })
+    hold(mut g, 0, 120)
+    assert g.signal == 0.0 && count_cue(g, .Ping) == 0
+}
+
+test "stone stops lantern light and jungle dims it" {
+    let w = World { seed: 0, tiles: Vec.filled(TILES, Tile.Sand), isles: [] }
+    let from = Spot { x: 50, y: 50 }
+    let to = Spot { x: 56, y: 50 }
+    let open = cast_ray(w, from, to, 9.0)
+    w.set(Spot { x: 53, y: 50 }, .Jungle)
+    let shaded = cast_ray(w, from, to, 9.0)
+    assert open > shaded && shaded > 0.0
+    w.set(Spot { x: 53, y: 50 }, .Wall)
+    assert cast_ray(w, from, to, 9.0) == 0.0
+    // The wall itself is still lit.
+    assert cast_ray(w, from, Spot { x: 53, y: 50 }, 9.0) > 0.0
+    assert cast_ray(w, from, Spot { x: 60, y: 50 }, 9.0) == 0.0
+}
+
+test "dousing the lantern shrinks the light but keeps the memory" {
+    let g = Game.new(6)
+    let bright = count_lit(g)
+    let seen = g.fog.seen.clone()
+    hold(mut g, KEY_LANTERN, 1)
+    assert count_lit(g) < bright
+    assert g.fog.seen == seen
+}
+
+test "walkers stay out of deep water and the ship stays off land" (seed: u64) {
+    let g = Game.new(seed)
+    let rng = std.rand.seeded(seed)
+    for _ in 0u64..60 {
+        let keys = rng.below(16).to_u32()
+        for _ in 0u64..10 { g.step(TICK, keys) }
+        assert g.hunt.world.at(g.player.at.spot()).is_walkable()
+    }
+    stand(mut g, g.hunt.spawn)
+    hold(mut g, KEY_USE, 1)
+    assert g.player.aboard
+    for _ in 0u64..60 {
+        let keys = rng.below(16).to_u32()
+        for _ in 0u64..10 { g.step(TICK, keys) }
+        assert g.hunt.world.at(g.ship.spot()).is_sailable()
+    }
+}
+
+test "the ship lands its crew on firm ground" {
+    let g = Game.new(8)
+    hold(mut g, KEY_USE, 1)
+    assert g.player.aboard && g.can_board()
+    hold(mut g, 0, 1)
+    hold(mut g, KEY_USE, 1)
+    assert !g.player.aboard
+    assert g.hunt.world.at(g.player.at.spot()).is_safe()
+}
+
+test "quicksand hurts anyone who lingers" {
+    let g = Game.new(1)
+    let i = g.hunt.world.tiles.index_of(.Quicksand)?
+    stand(mut g, Spot.from_index(i))
+    hold(mut g, 0, 60)
+    assert g.player.health == MAX_HEALTH && count_cue(g, .Sinking) == 1
+    hold(mut g, 0, 60)
+    assert g.player.health < MAX_HEALTH
+}

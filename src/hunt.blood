@@ -1,0 +1,311 @@
+/// The treasure hunt: landmarks, riddles, and where everything is buried.
+namespace treasure_wasm
+
+pub const STEPS: u64 = 6
+pub const KEYS_NEEDED: u64 = 3
+const LANDMARKS: u64 = 12
+const STASHES: u64 = 30
+
+@derive(Copy, Eq, Show)
+pub enum Landmark.Kind {
+    Skull
+    Temple
+    Wreck
+    Idol
+}
+
+pub fn Landmark.Kind.code(k: Landmark.Kind) -> u8 {
+    match k {
+        .Skull => 0
+        .Temple => 1
+        .Wreck => 2
+        .Idol => 3
+    }
+}
+
+@derive(Copy)
+pub struct Landmark {
+    pub kind: Landmark.Kind
+    pub at: Spot
+    /// Which of the three names for its kind this one has.
+    pub title: u64
+}
+
+const SKULL_NAMES: [str; 3] = ["Dead Man's Grin", "the Widow's Skull", "Old Hollow-Eye"]
+const TEMPLE_NAMES: [str; 3] = ["the Temple of Tides", "the Drowned Shrine", "the Serpent Court"]
+const WRECK_NAMES: [str; 3] = ["the Crimson Maiden", "the Gilded Eel", "the Black Petrel"]
+const IDOL_NAMES: [str; 3] = ["the Weeping Idol", "the Sun-King's Finger", "the Idol of Blood"]
+
+pub fn Landmark.name(l: Landmark) -> str {
+    match l.kind {
+        .Skull => SKULL_NAMES[l.title].clone()
+        .Temple => TEMPLE_NAMES[l.title].clone()
+        .Wreck => WRECK_NAMES[l.title].clone()
+        .Idol => IDOL_NAMES[l.title].clone()
+    }
+}
+
+/// Compass points clockwise from north.
+pub const HEADINGS: [(i32, i32); 8] = [
+    (0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1),
+]
+const HEADING_NAMES: [str; 8] = [
+    "north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west",
+]
+
+/// One link of the chain: a message naming a landmark, and the chest it leads to.
+@derive(Copy)
+pub struct Step {
+    pub message: Spot
+    /// Carved on a stone tablet instead of corked in a bottle.
+    pub tablet: bool
+    pub landmark: u64
+    pub heading: u64
+    pub paces: i32
+    pub chest: Spot
+    pub cursed: bool
+    pub key: bool
+    pub gold: u32
+    pub read: bool
+    pub unearthed: bool
+    pub opened: bool
+}
+
+/// Loose gold for the metal detector to find.
+@derive(Copy)
+pub struct Stash {
+    pub at: Spot
+    pub gold: u32
+    pub cursed: bool
+    pub taken: bool
+}
+
+pub struct Hunt {
+    pub world: World
+    pub spawn: Spot
+    pub ship: Spot
+    pub landmarks: Vec<Landmark>
+    pub steps: Vec<Step>
+    pub stashes: Vec<Stash>
+}
+
+@derive(Copy)
+struct NoRoom {}
+
+/// Lays out a hunt for `seed`. A world with no room for one is thrown away and redrawn, still
+/// deterministically.
+pub fn Hunt.generate(seed: u64) -> Hunt {
+    let attempt = 0u64
+    loop {
+        assert attempt < 64
+        let drawn = try lay_out(std.rand.splitmix_word(seed, attempt))
+        if move drawn is .Ok(hunt) { return hunt }
+        attempt += 1
+    }
+}
+
+priv fn lay_out(seed: u64) -> Hunt fails { NoRoom } {
+    let rng = std.rand.seeded(seed)
+    let world = World.generate(seed)
+    let (spawn, ship) = pick_harbour(world, mut rng)?
+    let landmarks = raise_landmarks(mut world, spawn, ship, mut rng)?
+    let reach = world.reachable(spawn, ship)
+    let steps = chain_steps(world, reach, spawn, landmarks, mut rng)?
+    let stashes = bury_stashes(world, reach, steps, mut rng)?
+    Hunt { world, spawn, ship, landmarks, steps, stashes }
+}
+
+/// A beach on the middle island beside water that opens onto the ocean.
+priv fn pick_harbour(w: World, mut rng: std.rand.Rng) -> (Spot, Spot) fails { NoRoom } {
+    let ocean = flood(w, [Spot { x: 0, y: 0 }], { t => t.is_sailable() })
+    let home = w.isles[4]
+    for _ in 0u64..4000 {
+        let s = Spot {
+            x: home.x.to_i32() + rng.range_i32(-34, 34)
+            y: home.y.to_i32() + rng.range_i32(-34, 34)
+        }
+        if w.at(s) != Tile.Sand { continue }
+        for i in 0u64..4 {
+            let n = s.shift(SIDES[i].0, SIDES[i].1)
+            if n.in_bounds() && ocean[n.index()] { return (s, n) }
+        }
+    }
+    fail NoRoom {}
+}
+
+/// Whether every tile within `margin` of `s` is dry land.
+priv fn has_footing(w: World, s: Spot, margin: i32) -> bool {
+    for dy in -margin..=margin {
+        for dx in -margin..=margin {
+            if !w.at(s.shift(dx, dy)).is_dry() { return false }
+        }
+    }
+    true
+}
+
+priv fn raise_landmarks(
+    mut w: World, spawn: Spot, ship: Spot, mut rng: std.rand.Rng,
+) -> Vec<Landmark> fails { NoRoom } {
+    let reach = w.reachable(spawn, ship)
+    let kinds: [Landmark.Kind; 4] = [.Skull, .Temple, .Wreck, .Idol]
+    let raised: Vec<Landmark> = []
+    let tries = 0u64
+    while raised.len() < LANDMARKS {
+        tries += 1
+        if tries > 20000 { fail NoRoom {} }
+        let s = Spot { x: rng.range_i32(BORDER, SIZE - BORDER), y: rng.range_i32(BORDER, SIZE - BORDER) }
+        let n = raised.len()
+        let kind = kinds[n % 4]
+        let margin: i32 = if kind is .Temple { 4 } else { 2 }
+        if !reach[s.index()] || s.paces_to(spawn) < 7 || !has_footing(w, s, margin) { continue }
+        let crowded = false
+        for other in raised { if other.at.paces_to(s) < 13 { crowded = true } }
+        if crowded { continue }
+        stamp(mut w, s, kind)
+        raised.push(Landmark { kind, at: s, title: n / 4 })
+    }
+    raised
+}
+
+/// Draws a landmark onto the map, on firm ground.
+priv fn stamp(mut w: World, s: Spot, kind: Landmark.Kind) {
+    let r: i32 = if kind is .Temple { 4 } else { 2 }
+    for dy in -r..=r {
+        for dx in -r..=r {
+            if w.at(s.shift(dx, dy)) is .Quicksand { w.set(s.shift(dx, dy), .Sand) }
+        }
+    }
+    match kind {
+        .Wreck => w.set(s, .Wreck)
+        .Idol => w.set(s, .Idol)
+        .Skull => {
+            w.set(s, .Skull)
+            for i in 0u64..4 { w.set(s.shift(SIDES[i].0, SIDES[i].1), .Skull) }
+        }
+        // A walled court with a doorway in the middle of each side.
+        .Temple => {
+            for dy in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    let rim = dx.abs() == 3 || dy.abs() == 3
+                    let door = dx == 0 || dy == 0
+                    let t: Tile = if rim && !door { .Wall } else { .Temple }
+                    w.set(s.shift(dx, dy), t)
+                }
+            }
+        }
+    }
+}
+
+/// A dry, reachable tile with nothing buried close by.
+priv fn is_plot(w: World, reach: Vec<bool>, steps: Vec<Step>, s: Spot) -> bool {
+    if !s.in_bounds() || !reach[s.index()] || !w.at(s).is_diggable() { return false }
+    for step in steps {
+        if step.chest.paces_to(s) < 4 || step.message.paces_to(s) < 2 { return false }
+    }
+    true
+}
+
+priv fn chain_steps(
+    w: World, reach: Vec<bool>, spawn: Spot, landmarks: Vec<Landmark>, mut rng: std.rand.Rng,
+) -> Vec<Step> fails { NoRoom } {
+    let order = [i for i in 0..landmarks.len()]
+    rng.shuffle(mut order)
+    let steps: Vec<Step> = []
+    let from = spawn
+    for n in 0..STEPS {
+        let landmark = order[n]
+        let (heading, paces, chest) = pick_chest(w, reach, steps, landmarks[landmark].at, mut rng)?
+        let tablet = n % 2 == 1
+        let message = if tablet {
+            // Tablets stand in a temple court.
+            landmarks[1 + 4 * (n / 2)].at
+        } else {
+            pick_beach(w, reach, steps, chest, from, mut rng)?
+        }
+        steps.push(Step {
+            message, tablet, landmark, heading, paces, chest
+            cursed: n % 2 == 1 || n + 1 == STEPS
+            key: n + 1 < STEPS && n % 2 == 0
+            gold: 100 + 75 * n.to_u32() + (if n + 1 == STEPS { 1500 } else { 0 })
+            read: false, unearthed: false, opened: false
+        })
+        from = chest
+    }
+    steps
+}
+
+priv fn pick_chest(
+    w: World, reach: Vec<bool>, steps: Vec<Step>, from: Spot, mut rng: std.rand.Rng,
+) -> (u64, i32, Spot) fails { NoRoom } {
+    for _ in 0u64..400 {
+        let heading = rng.below(8)
+        let paces = rng.range_i32(5, 15)
+        let s = from.shift(HEADINGS[heading].0 * paces, HEADINGS[heading].1 * paces)
+        if is_plot(w, reach, steps, s) { return (heading, paces, s) }
+    }
+    fail NoRoom {}
+}
+
+/// The sandy tile, out of many sampled, that is nearest a short stroll from `from`.
+priv fn pick_beach(
+    w: World, reach: Vec<bool>, steps: Vec<Step>, chest: Spot, from: Spot, mut rng: std.rand.Rng,
+) -> Spot fails { NoRoom } {
+    let best: Option<Spot> = .None
+    let score: i32 = 1000
+    for _ in 0u64..3000 {
+        let s = Spot { x: rng.range_i32(0, SIZE), y: rng.range_i32(0, SIZE) }
+        if w.at(s) != Tile.Sand || !is_plot(w, reach, steps, s) || chest.paces_to(s) < 4 { continue }
+        let off = (s.paces_to(from) - 9).abs()
+        if off < score {
+            score = off
+            best = .Some(s)
+        }
+    }
+    let .Some(s) = best else { fail NoRoom {} }
+    s
+}
+
+priv fn bury_stashes(
+    w: World, reach: Vec<bool>, steps: Vec<Step>, mut rng: std.rand.Rng,
+) -> Vec<Stash> fails { NoRoom } {
+    let buried: Vec<Stash> = []
+    for _ in 0u64..20000 {
+        if buried.len() == STASHES { return buried }
+        let at = Spot { x: rng.range_i32(0, SIZE), y: rng.range_i32(0, SIZE) }
+        if !is_plot(w, reach, steps, at) || buried.any({ b => b.at.paces_to(at) < 6 }) { continue }
+        buried.push(Stash {
+            at, gold: 15 + 5 * rng.below(12).to_u32(), cursed: rng.below(5) == 0, taken: false
+        })
+    }
+    fail NoRoom {}
+}
+
+/// The message for step `n`, as the player reads it.
+pub fn Hunt.riddle(h: Hunt, n: u64) -> str {
+    let step = h.steps[n]
+    let mark = h.landmarks[step.landmark]
+    let name = mark.name()
+    let opening = match mark.kind {
+        .Skull => "Where stone jaws gape and gulls won't land,\n$name leers o'er the sand."
+        .Temple => "Where drowned gods sleep in courts of stone,\nstand in the heart of $name, alone."
+        .Wreck => "Her ribs lie bare, her crew lie deep:\n$name has a watch to keep."
+        .Idol => "It saw the first ship, and shall see the last:\n$name, whose shadow is cast."
+    }
+    let closing = if n + 1 == STEPS {
+        "Three keys it wants, and blood it's had.\nThe captain's hoard drives all men mad."
+    } else if step.cursed {
+        "Dig if ye dare, but draw your blade:\nthey guard it still, the crew that stayed."
+    } else {
+        "Dig there, and mind what else ye find:\na key was never left behind."
+    }
+    "$opening\n\nMarch ${step.paces} paces ${HEADING_NAMES[step.heading]}.\n\n$closing"
+}
+
+pub fn Hunt.is_message_out(h: Hunt, n: u64) -> bool {
+    let step = h.steps[n]
+    !step.read && !step.opened && (n == 0 || h.steps[n - 1].opened)
+}
+
+pub fn Hunt.keys_held(h: Hunt) -> u64 {
+    h.steps.fold(0, { (sum: u64, s: Step) -> u64 => if s.key && s.opened { sum + 1 } else { sum } })
+}

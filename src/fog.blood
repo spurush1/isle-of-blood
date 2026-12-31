@@ -1,0 +1,65 @@
+/// Lantern light: one ray per tile, dimmed by jungle and stopped by stone.
+namespace treasure_wasm
+
+/// Extra reach a ray spends crossing one jungle tile.
+const JUNGLE_SHADE: f32 = 1.4
+pub const LANTERN_REACH: f32 = 9.0
+pub const DARK_REACH: f32 = 3.2
+pub const DECK_REACH: f32 = 13.0
+
+pub struct Fog {
+    /// Brightness now, `0..=255`.
+    pub lit: Vec<u8>
+    /// Tiles ever lit, which the map remembers.
+    pub seen: Vec<bool>
+    /// Goes up whenever `seen` grows, so JavaScript knows to redraw its chart.
+    pub version: u32
+}
+
+pub fn Fog.new() -> Fog {
+    Fog { lit: Vec.filled(TILES, 0), seen: Vec.filled(TILES, false), version: 0 }
+}
+
+/// Brightness of `to` seen from `from`, `0.0` when out of reach or hidden.
+pub fn cast_ray(w: World, from: Spot, to: Spot, reach: f32) -> f32 {
+    let dx = to.x - from.x
+    let dy = to.y - from.y
+    let distance = (dx * dx + dy * dy).to_f32().sqrt()
+    if distance > reach { return 0.0 }
+    let steps = std.num.max(dx.abs(), dy.abs())
+    let spent = distance
+    for i in 1..steps {
+        let t = i.to_f32() / steps.to_f32()
+        let s = Spot {
+            x: from.x + (dx.to_f32() * t).round().to_i32()
+            y: from.y + (dy.to_f32() * t).round().to_i32()
+        }
+        let tile = w.at(s)
+        if tile.blocks_sight() { return 0.0 }
+        if tile is .Jungle { spent += JUNGLE_SHADE }
+        if spent > reach { return 0.0 }
+    }
+    1.0 - 0.8 * spent / reach
+}
+
+/// Relights the world around `from`.
+pub fn Fog.relight(mut f: Fog, w: World, from: Spot, reach: f32) {
+    for b in mut f.lit { b = 0 }
+    let r = reach.ceil().to_i32()
+    let grew = false
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let s = from.shift(dx, dy)
+            if !s.in_bounds() { continue }
+            let light = cast_ray(w, from, s, reach)
+            if light <= 0.0 { continue }
+            let i = s.index()
+            f.lit[i] = (light * 255.0).to_u8()
+            if !f.seen[i] {
+                f.seen[i] = true
+                grew = true
+            }
+        }
+    }
+    if grew { f.version += 1 }
+}

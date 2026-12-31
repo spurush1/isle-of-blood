@@ -1,0 +1,204 @@
+/// The archipelago: tiles, deterministic noise and reachability.
+namespace treasure_wasm
+
+pub const SIZE: i32 = 192
+pub const TILES: u64 = 36864
+/// Paces of open ocean kept around the edge of the world.
+const BORDER: i32 = 6
+
+@derive(Copy, Eq, Show)
+pub enum Tile {
+    Deep
+    Reef
+    Sand
+    Jungle
+    Temple
+    Skull
+    Quicksand
+    Wall
+    Wreck
+    Idol
+}
+
+/// The byte JavaScript reads for a tile. `web/main.js` mirrors this table.
+pub fn Tile.code(t: Tile) -> u8 {
+    match t {
+        .Deep => 0
+        .Reef => 1
+        .Sand => 2
+        .Jungle => 3
+        .Temple => 4
+        .Skull => 5
+        .Quicksand => 6
+        .Wall => 7
+        .Wreck => 8
+        .Idol => 9
+    }
+}
+
+pub fn Tile.is_dry(t: Tile) -> bool { t is .Sand | .Jungle | .Temple | .Quicksand }
+
+pub fn Tile.is_walkable(t: Tile) -> bool { t.is_dry() || t is .Reef }
+
+/// Walkable without sinking. Solvability never relies on crossing quicksand.
+pub fn Tile.is_safe(t: Tile) -> bool { t is .Reef | .Sand | .Jungle | .Temple }
+
+pub fn Tile.is_sailable(t: Tile) -> bool { t is .Deep | .Reef }
+
+pub fn Tile.is_diggable(t: Tile) -> bool { t is .Sand | .Jungle }
+
+pub fn Tile.blocks_sight(t: Tile) -> bool { t is .Skull | .Wall | .Idol }
+
+@derive(Copy, Eq, Show)
+pub struct Spot {
+    pub x: i32
+    pub y: i32
+}
+
+pub fn Spot.in_bounds(s: Spot) -> bool { s.x >= 0 && s.y >= 0 && s.x < SIZE && s.y < SIZE }
+
+pub fn Spot.index(s: Spot) -> u64 { (s.y * SIZE + s.x).to_u64() }
+
+pub fn Spot.from_index(i: u64) -> Spot {
+    let n = i.to_i32()
+    Spot { x: n % SIZE, y: n / SIZE }
+}
+
+pub fn Spot.shift(s: Spot, dx: i32, dy: i32) -> Spot { Spot { x: s.x + dx, y: s.y + dy } }
+
+/// King's-move distance, so one pace may be diagonal.
+pub fn Spot.paces_to(a: Spot, b: Spot) -> i32 {
+    std.num.max((a.x - b.x).abs(), (a.y - b.y).abs())
+}
+
+pub const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+/// A random number in `0..1` fixed by a seed and a grid point.
+priv fn lattice(seed: u64, x: u64, y: u64) -> f32 {
+    let word = std.rand.splitmix_word(seed, (y << 20) ^ x)
+    (word >> 40).to_f32() / 16777216.0
+}
+
+/// Smoothly interpolated lattice noise in `0..1`, for non-negative coordinates.
+priv fn value_noise(seed: u64, x: f32, y: f32) -> f32 {
+    let x0 = x.to_u64()
+    let y0 = y.to_u64()
+    let fx = x - x0.to_f32()
+    let fy = y - y0.to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let top = lattice(seed, x0, y0) * (1.0 - sx) + lattice(seed, x0 + 1, y0) * sx
+    let low = lattice(seed, x0, y0 + 1) * (1.0 - sx) + lattice(seed, x0 + 1, y0 + 1) * sx
+    top * (1.0 - sy) + low * sy
+}
+
+/// Four octaves of `value_noise`, still in `0..1`.
+pub fn fractal_noise(seed: u64, x: f32, y: f32) -> f32 {
+    let sum: f32 = 0.0
+    let weight: f32 = 0.5
+    let scale: f32 = 1.0
+    for octave in 0u64..4 {
+        sum += weight * value_noise(seed ^ (octave * 7919), x * scale, y * scale)
+        weight *= 0.5
+        scale *= 2.0
+    }
+    sum / 0.9375
+}
+
+@derive(Copy)
+pub struct Isle {
+    pub x: f32
+    pub y: f32
+    pub radius: f32
+}
+
+pub struct World {
+    pub seed: u64
+    pub tiles: Vec<Tile>
+    pub isles: Vec<Isle>
+}
+
+/// Anything off the edge of the world is deep ocean.
+pub fn World.at(w: World, s: Spot) -> Tile {
+    if s.in_bounds() { w.tiles[s.index()] } else { .Deep }
+}
+
+pub fn World.set(mut w: World, s: Spot, t: Tile) {
+    if s.in_bounds() { w.tiles[s.index()] = t }
+}
+
+/// Nine islands on a jittered grid, roughened with noise. The same seed gives the same world.
+pub fn World.generate(seed: u64) -> World {
+    let rng = std.rand.seeded(seed ^ 0x15_1e)
+    let isles: Vec<Isle> = []
+    for gy in 0u64..3 {
+        for gx in 0u64..3 {
+            isles.push(Isle {
+                x: 34.0 + 62.0 * gx.to_f32() + rng.range_f32(-10.0, 10.0)
+                y: 34.0 + 62.0 * gy.to_f32() + rng.range_f32(-10.0, 10.0)
+                radius: rng.range_f32(19.0, 29.0)
+            })
+        }
+    }
+    let tiles: Vec<Tile> = Vec.with_capacity(TILES)
+    for i in 0..TILES { tiles.push(terrain(seed, isles, Spot.from_index(i))) }
+    World { seed, tiles, isles }
+}
+
+priv fn terrain(seed: u64, isles: Vec<Isle>, s: Spot) -> Tile {
+    let edge = std.num.min(std.num.min(s.x, s.y), std.num.min(SIZE - 1 - s.x, SIZE - 1 - s.y))
+    if edge < BORDER { return .Deep }
+    let x = s.x.to_f32()
+    let y = s.y.to_f32()
+    let land: f32 = -10.0
+    for isle in isles {
+        let dx = x - isle.x
+        let dy = y - isle.y
+        land = land.max(1.0 - (dx * dx + dy * dy).sqrt() / isle.radius)
+    }
+    let height = land + 1.1 * (fractal_noise(seed ^ 1, x / 13.0, y / 13.0) - 0.5)
+    if height < 0.02 { return .Deep }
+    if height < 0.17 { return .Reef }
+    if height < 0.33 { return .Sand }
+    if fractal_noise(seed ^ 3, x / 7.0, y / 7.0) > 0.68 { return .Quicksand }
+    if fractal_noise(seed ^ 2, x / 11.0, y / 11.0) > 0.44 { .Jungle } else { .Sand }
+}
+
+/// Every tile joined to `starts` by side steps over tiles that `pass`.
+pub fn flood(w: World, starts: Vec<Spot>, pass: Tile -> bool) -> Vec<bool> {
+    let seen = Vec.filled(TILES, false)
+    let queue: Vec<Spot> = []
+    for s in starts {
+        if s.in_bounds() && pass(w.at(s)) && !seen[s.index()] {
+            seen[s.index()] = true
+            queue.push(s)
+        }
+    }
+    let head = 0u64
+    while head < queue.len() {
+        let s = queue[head]
+        head += 1
+        for i in 0u64..4 {
+            let n = s.shift(SIDES[i].0, SIDES[i].1)
+            if n.in_bounds() && !seen[n.index()] && pass(w.at(n)) {
+                seen[n.index()] = true
+                queue.push(n)
+            }
+        }
+    }
+    seen
+}
+
+/// Tiles a careful pirate can stand on: walk from `spawn`, or land anywhere the ship can moor.
+pub fn World.reachable(w: World, spawn: Spot, ship: Spot) -> Vec<bool> {
+    let sea = flood(w, [ship], { t => t.is_sailable() })
+    let starts: Vec<Spot> = [spawn]
+    for i in 0..TILES {
+        if sea[i] {
+            let s = Spot.from_index(i)
+            starts.push(s)
+            for k in 0u64..4 { starts.push(s.shift(SIDES[k].0, SIDES[k].1)) }
+        }
+    }
+    flood(w, starts, { t => t.is_safe() })
+}

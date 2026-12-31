@@ -1,0 +1,206 @@
+/// The WebAssembly boundary. JavaScript lends one block of memory, and Blood fills flat typed
+/// slices of it: no JSON and no copies outside wasm memory. A game is an opaque handle.
+namespace treasure_wasm
+
+pub const HUD_WORDS: u64 = 32
+/// Floats per entity: kind, x, y, facing, state, health, flash, id.
+pub const ENTITY_WORDS: u64 = 8
+/// Floats per particle: x, y, age in `0..1`, kind.
+pub const PARTICLE_WORDS: u64 = 4
+/// Floats per event: cue, x, y, value.
+pub const EVENT_WORDS: u64 = 4
+
+/// Bit set on a map byte whose tile has been dug.
+const DUG_BIT: u8 = 128
+/// The fog byte for a tile that was seen before but is dark now. Lit tiles are brighter.
+const FOG_SEEN: u8 = 1
+/// The chart byte for a tile never seen.
+const CHART_UNKNOWN: u8 = 255
+
+/// Fills consecutive fixed-width records, stopping when the slice is full.
+@derive(Copy)
+struct Record { at: u64 = 0 }
+
+priv fn put(mut r: Record, mut out: [f32], row: [f32]) {
+    if r.at + row.len() > out.len() { return }
+    for i in 0..row.len() { out[r.at + i] = row[i] }
+    r.at += row.len()
+}
+
+@export("iob_new")
+pub fn iob_new(seed: u64) -> u64 { std.hot.box_new<Game>(Game.new(seed)) }
+
+@export("iob_free")
+pub fn iob_free(handle: u64) -> bool { std.hot.try_box_drop<Game>(handle) }
+
+/// Tiles along one side of the world.
+@export("iob_size")
+pub fn iob_size() -> u32 { SIZE.to_u32() }
+
+@export("iob_step")
+pub fn iob_step(handle: u64, dt: f32, keys: u32) -> bool {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return false }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    g.step(dt.max(0.0).min(0.05), keys)
+    true
+}
+
+/// Fills the `width` wide window of map and fog bytes whose top-left tile is `(left, top)`.
+@export("iob_window")
+pub fn iob_window(handle: u64, left: i32, top: i32, width: u32, mut map: [u8], mut fog: [u8]) -> bool {
+    if width == 0 || map.len() != fog.len() { return false }
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return false }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let across = width.to_u64()
+    for i in 0..map.len() {
+        let s = Spot { x: left + (i % across).to_i32(), y: top + (i / across).to_i32() }
+        if !s.in_bounds() {
+            map[i] = 0
+            fog[i] = 0
+            continue
+        }
+        let at = s.index()
+        map[i] = g.hunt.world.tiles[at].code() | (if g.dug[at] { DUG_BIT } else { 0 })
+        fog[i] = if g.fog.seen[at] { std.num.max(g.fog.lit[at], FOG_SEEN) } else { 0 }
+    }
+    true
+}
+
+/// Fills the whole world's tiles for the parchment, with `255` where nobody has looked.
+@export("iob_chart")
+pub fn iob_chart(handle: u64, mut out: [u8]) -> bool {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return false }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    for i in 0..std.num.min(out.len(), TILES) {
+        out[i] = if g.fog.seen[i] {
+            g.hunt.world.tiles[i].code() | (if g.dug[i] { DUG_BIT } else { 0 })
+        } else {
+            CHART_UNKNOWN
+        }
+    }
+    true
+}
+
+/// Entities in drawing order; returns how many floats were written.
+///
+/// Kinds: 0 ship, 1 bottle, 2 tablet, 3 chest (state 0 locked, 1 open), 4 skeleton (state is
+/// seconds left rising), 5 player.
+@export("iob_entities")
+pub fn iob_entities(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let r = Record {}
+    let p = g.player.at
+    let face = g.player.facing
+    let angle = face.y.atan2(face.x)
+    for n in 0..STEPS {
+        let step = g.hunt.steps[n]
+        let id = n.to_f32()
+        if g.hunt.is_message_out(n) {
+            let at = Point.of(step.message)
+            put(mut r, mut out, [if step.tablet { 2.0 } else { 1.0 }, at.x, at.y, 0.0, 0.0, 0.0, 0.0, id])
+        }
+        if step.unearthed {
+            let at = Point.of(step.chest)
+            put(mut r, mut out, [3.0, at.x, at.y, 0.0, if step.opened { 1.0 } else { 0.0 }, 0.0, 0.0, id])
+        }
+    }
+    put(mut r, mut out, [0.0, g.ship.x, g.ship.y, angle, if g.player.aboard { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+    if !g.player.aboard {
+        let state = g.player.digging.max(0.0)
+        put(mut r, mut out, [5.0, p.x, p.y, angle, state, g.player.health, g.player.guarded, g.player.slashing])
+    }
+    for i in 0..g.skeletons.len() {
+        let foe = g.skeletons[i]
+        let state = foe.rising.max(0.0)
+        put(mut r, mut out, [4.0, foe.at.x, foe.at.y, foe.facing, state, foe.health.to_f32(), foe.flash, i.to_f32()])
+    }
+    r.at.to_u32()
+}
+
+@export("iob_particles")
+pub fn iob_particles(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let r = Record {}
+    for p in g.particles { put(mut r, mut out, [p.at.x, p.at.y, p.age / p.life, p.dust.code().to_f32()]) }
+    r.at.to_u32()
+}
+
+/// Hands over the cues raised since the last call, and forgets them.
+@export("iob_events")
+pub fn iob_events(handle: u64, mut out: [f32]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let r = Record {}
+    for e in g.events { put(mut r, mut out, [e.cue.code().to_f32(), e.at.x, e.at.y, e.value]) }
+    g.events.clear()
+    r.at.to_u32()
+}
+
+/// Everything the heads-up display shows, one float each. `web/main.js` names the slots.
+@export("iob_hud")
+pub fn iob_hud(handle: u64, mut out: [f32]) -> bool {
+    if out.len() < HUD_WORDS { return false }
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return false }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let p = g.player.at
+    let goal = g.objective()
+    let needle = if goal is .Some(s) { (Point.of(s).y - p.y).atan2(Point.of(s).x - p.x) } else { 0.0 }
+    let link = g.current_step()
+    let mark = g.hunt.landmarks[g.hunt.steps[link].landmark].at
+    let read = g.hunt.steps[link].read
+    let row: [f32; 20] = [
+        p.x, p.y, g.player.health, g.player.gold.to_f32(),
+        needle, if goal is .Some(_) { 1.0 } else { 0.0 }, g.signal, g.hunt.keys_held().to_f32(),
+        g.phase.code().to_f32(), if g.player.aboard { 1.0 } else { 0.0 },
+        if g.player.lantern { 1.0 } else { 0.0 }, link.to_f32(),
+        if read { 1.0 } else { 0.0 }, mark.x.to_f32(), mark.y.to_f32(), g.fog.version.to_f32(),
+        if g.can_board() { 1.0 } else { 0.0 }, if g.player.moving { 1.0 } else { 0.0 },
+        g.player.sinking, g.time,
+    ]
+    for i in 0..row.len() { out[i] = row[i] }
+    true
+}
+
+/// The first step whose chest is still shut, or the last one after victory.
+pub fn Game.current_step(g: Game) -> u64 {
+    g.hunt.steps.find_index({ s => !s.opened }) ?? (STEPS - 1)
+}
+
+/// Whether the use key would board the ship or go ashore right now.
+pub fn Game.can_board(g: Game) -> bool {
+    if g.player.aboard { g.landing().is_some() } else { g.ship.distance(g.player.at) < 2.3 }
+}
+
+/// The UTF-8 riddle for step `n`; `0` until its message is found.
+@export("iob_riddle")
+pub fn iob_riddle(handle: u64, n: u32, mut out: [u8]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let i = n.to_u64()
+    if i >= STEPS || !g.hunt.steps[i].read { return 0 }
+    std.slice.copy_bytes(mut out, g.hunt.riddle(i)).to_u32()
+}
+
+@export("iob_landmark_count")
+pub fn iob_landmark_count(handle: u64) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    g.hunt.landmarks.len().to_u32()
+}
+
+/// Landmark `n` as `[kind, x, y, known]`, with its name in `name`; returns the name's length.
+@export("iob_landmark")
+pub fn iob_landmark(handle: u64, n: u32, mut out: [f32], mut name: [u8]) -> u32 {
+    let .Some(g) = std.hot.try_box_take<Game>(handle) else { return 0 }
+    defer { std.hot.box_put<Game>(handle, move g) }
+    let i = n.to_u64()
+    if i >= g.hunt.landmarks.len() || out.len() < 4 { return 0 }
+    let mark = g.hunt.landmarks[i]
+    out[0] = mark.kind.code().to_f32()
+    out[1] = mark.at.x.to_f32()
+    out[2] = mark.at.y.to_f32()
+    out[3] = if g.fog.seen[mark.at.index()] { 1.0 } else { 0.0 }
+    std.slice.copy_bytes(mut name, mark.name()).to_u32()
+}

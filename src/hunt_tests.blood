@@ -1,0 +1,120 @@
+/// Every hunt must be winnable. These checks walk the world with their own search, not the
+/// flood fill the generator used.
+namespace treasure_wasm
+
+/// Tiles a pirate could stand on, found by sweeping the map until nothing changes.
+///
+/// `foot` spreads over safe ground and `sea` over water. A ship lands its crew on any safe tile
+/// beside it. Going back is always possible: the ship waits where it was left.
+priv fn sweep_reach(h: Hunt) -> Vec<bool> {
+    let foot = Vec.filled(TILES, false)
+    let sea = Vec.filled(TILES, false)
+    foot[h.spawn.index()] = true
+    sea[h.ship.index()] = true
+    let changed = true
+    while changed {
+        changed = false
+        for pass in 0u64..2 {
+            for k in 0..TILES {
+                let i = if pass == 0 { k } else { TILES - 1 - k }
+                let s = Spot.from_index(i)
+                let tile = h.world.tiles[i]
+                let foot_near = false
+                let sea_near = false
+                for side in 0u64..4 {
+                    let n = s.shift(SIDES[side].0, SIDES[side].1)
+                    if !n.in_bounds() { continue }
+                    if foot[n.index()] { foot_near = true }
+                    if sea[n.index()] { sea_near = true }
+                }
+                if !sea[i] && sea_near && tile.is_sailable() {
+                    sea[i] = true
+                    changed = true
+                }
+                if !foot[i] && (foot_near || sea_near || sea[i]) && tile.is_safe() {
+                    foot[i] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    foot
+}
+
+priv fn assert_solvable(seed: u64) {
+    let h = Hunt.generate(seed)
+    let foot = sweep_reach(h)
+    assert h.world.at(h.spawn).is_safe()
+    assert h.world.at(h.ship).is_sailable()
+    assert h.spawn.paces_to(h.ship) == 1
+    assert h.steps.len() == STEPS
+    let keys = 0u64
+    for n in 0..STEPS {
+        let step = h.steps[n]
+        // The message can be picked up on foot.
+        assert foot[step.message.index()]
+        assert h.world.at(step.message).is_dry()
+        // The chest, and any key in it, can be reached and dug out.
+        assert foot[step.chest.index()]
+        assert h.world.at(step.chest).is_diggable()
+        // Following the riddle from its landmark ends on the chest.
+        let mark = h.landmarks[step.landmark].at
+        let (dx, dy) = HEADINGS[step.heading]
+        assert mark.shift(dx * step.paces, dy * step.paces) == step.chest
+        if step.key {
+            keys += 1
+            // Keys come before the lock they open.
+            assert n + 1 < STEPS
+        }
+    }
+    assert keys == KEYS_NEEDED
+    for stash in h.stashes {
+        assert foot[stash.at.index()]
+        assert h.world.at(stash.at).is_diggable()
+    }
+}
+
+test "every clue, key and chest is reachable" (seed: u64) { assert_solvable(seed) }
+
+test "sparse and extreme seeds are solvable too" {
+    assert_solvable(1720)
+    assert_solvable(std.u64.MAX)
+}
+
+test "one seed always draws the same hunt" {
+    let a = Hunt.generate(42)
+    let b = Hunt.generate(42)
+    assert a.world.tiles == b.world.tiles
+    assert a.spawn == b.spawn
+    for n in 0..STEPS {
+        assert a.steps[n].chest == b.steps[n].chest
+        assert a.riddle(n) == b.riddle(n)
+    }
+    assert Hunt.generate(43).world.tiles != a.world.tiles
+}
+
+test "the archipelago has every kind of ground" (seed: u64) {
+    let w = Hunt.generate(seed).world
+    let kinds: [Tile; 10] = [.Deep, .Reef, .Sand, .Jungle, .Temple, .Skull, .Quicksand, .Wall, .Wreck, .Idol]
+    for kind in kinds { assert w.tiles.contains(kind) }
+}
+
+test "no two things share a plot" (seed: u64) {
+    let h = Hunt.generate(seed)
+    for a in 0..STEPS {
+        for b in 0..STEPS {
+            assert a == b || h.steps[a].chest.paces_to(h.steps[b].chest) >= 4
+            assert h.steps[a].chest.paces_to(h.steps[b].message) >= 2
+        }
+    }
+}
+
+test "a riddle names its landmark, heading and paces" {
+    let h = Hunt.generate(7)
+    for n in 0..STEPS {
+        let text = h.riddle(n)
+        assert text.contains(h.landmarks[h.steps[n].landmark].name())
+        assert text.contains("March ${h.steps[n].paces} paces ")
+    }
+    assert h.riddle(STEPS - 1).contains("Three keys")
+}
